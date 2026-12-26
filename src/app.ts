@@ -3,6 +3,7 @@ import type pg from "pg";
 import { AccessToken, DirectFileOutput, EgressClient, RoomServiceClient, TrackType, WebhookReceiver } from "livekit-server-sdk";
 import { errorHandler, HttpError, requireInternal } from "./http/auth.js";
 import { internalCall } from "./http/internal-client.js";
+import { deleteObject, playUrl } from "./s3.js";
 import { computeAttendance } from "./domain/attendance.js";
 
 const CASE_URL = process.env.CASE_SERVICE_URL ?? "http://case-service:4001";
@@ -120,6 +121,29 @@ export function buildApp(db: pg.Pool, lk: LiveKit) {
       await finalize(roomName);
     }
     return { ok: true };
+  });
+
+  // recordings of a case for case-service (which decides who may listen); one file per speaker
+  app.get<{ Querystring: { caseId: string } }>("/internal/recordings", async (req) => {
+    requireInternal(req);
+    const { rows } = await db.query(
+      `SELECT r.id, r.identity, r.object_key, r.started_at, m.sitting_id, m.label FROM recordings r JOIN rooms m ON m.id = r.room_id
+       WHERE m.case_id = $1 AND r.deleted_at IS NULL ORDER BY r.started_at`,
+      [req.query.caseId],
+    );
+    const recordings = await Promise.all(rows.map(async (r) => ({ id: String(r.id), sittingId: r.sitting_id, label: r.label, identity: r.identity, startedAt: r.started_at, url: await playUrl(r.object_key) })));
+    return { recordings };
+  });
+
+  // retention: delete every file of a case (case-service checks the 3-day rule and open reports)
+  app.post<{ Body: { caseId: string } }>("/internal/recordings/purge", async (req) => {
+    requireInternal(req);
+    const { rows } = await db.query("SELECT r.id, r.object_key FROM recordings r JOIN rooms m ON m.id = r.room_id WHERE m.case_id = $1 AND r.deleted_at IS NULL", [req.body.caseId]);
+    for (const r of rows) {
+      await deleteObject(r.object_key);
+      await db.query("UPDATE recordings SET deleted_at = now() WHERE id = $1", [r.id]);
+    }
+    return { deleted: rows.length };
   });
 
   return app;

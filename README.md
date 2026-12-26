@@ -9,6 +9,8 @@ Attendance is the overlap of "some expert in the room" and "some party in the ro
 | `/internal/rooms/join`, `/internal/rooms/end` | case-service |
 | `POST /webhooks/livekit` | LiveKit (signature checked) |
 
+Recordings are listed for case-service as short-lived, inline-only URLs (`GET /internal/recordings?caseId=`) and deleted on its retention call (`POST /internal/recordings/purge`).
+
 ## Run
 
 Part of the local stack (see `local-dev`). On its own:
