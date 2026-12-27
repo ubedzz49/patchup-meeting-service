@@ -60,6 +60,17 @@ export function buildApp(db: pg.Pool, lk: LiveKit) {
     },
   );
 
+  // the admin's 5-minute call with a new expert: not a sitting, so no billing, no presence rows and
+  // no recording (the webhook only handles "sitting-" rooms). identity-service decides who may join
+  app.post<{ Body: { callId: string; identity: string; name: string; minutes: number; startedAt: string } }>("/internal/verify-rooms/join", async (req) => {
+    requireInternal(req);
+    const b = req.body;
+    const name = `verify-${b.callId}`;
+    await lk.rooms.createRoom({ name, emptyTimeout: EMPTY_TIMEOUT_S, metadata: JSON.stringify({ label: "Verification call" }) });
+    const token = await lk.token(b.identity, b.name, name, (b.minutes + 30) * 60);
+    return { serverUrl: lk.publicUrl, token, room: name, label: "Verification call with the Patch Up team", plannedMinutes: b.minutes, startedAt: b.startedAt };
+  });
+
   // ends the room and settles attendance; returns noRoom when nobody ever opened it
   app.post<{ Body: { sittingId: string } }>("/internal/rooms/end", async (req) => {
     requireInternal(req);
