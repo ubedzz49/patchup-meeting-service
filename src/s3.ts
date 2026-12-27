@@ -24,3 +24,9 @@ export async function playUrl(key: string): Promise<string> {
 export async function deleteObject(key: string): Promise<void> {
   await client.send(new DeleteObjectCommand({ Bucket: RECORDINGS, Key: key }));
 }
+
+export async function readObject(key: string): Promise<Uint8Array> {
+  const res = await client.send(new GetObjectCommand({ Bucket: RECORDINGS, Key: key }));
+  if (!res.Body) throw new Error(`recording ${key} has no body`);
+  return await res.Body.transformToByteArray();
+}
