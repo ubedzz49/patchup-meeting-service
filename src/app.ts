@@ -3,7 +3,9 @@ import type pg from "pg";
 import { AccessToken, DirectFileOutput, EgressClient, RoomServiceClient, TrackType, WebhookReceiver } from "livekit-server-sdk";
 import { errorHandler, HttpError, requireInternal } from "./http/auth.js";
 import { internalCall } from "./http/internal-client.js";
-import { deleteObject, playUrl } from "./s3.js";
+import { deleteObject, playUrl, readObject } from "./s3.js";
+import { buildNotes } from "./ai/notes.js";
+import type { AiChains } from "./ai/providers.js";
 import { computeAttendance } from "./domain/attendance.js";
 
 const CASE_URL = process.env.CASE_SERVICE_URL ?? "http://case-service:4001";
@@ -34,7 +36,7 @@ export function liveKitFromEnv(): LiveKit {
   };
 }
 
-export function buildApp(db: pg.Pool, lk: LiveKit) {
+export function buildApp(db: pg.Pool, lk: LiveKit, ai: AiChains | null = null) {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
   app.setErrorHandler(errorHandler);
   // livekit signs the raw body, so keep it as text
@@ -154,7 +156,67 @@ export function buildApp(db: pg.Pool, lk: LiveKit) {
       await deleteObject(r.object_key);
       await db.query("UPDATE recordings SET deleted_at = now() WHERE id = $1", [r.id]);
     }
+    // the AI transcript and summary come from the recordings, so they go with them
+    await db.query("DELETE FROM ai_notes WHERE case_id = $1", [req.body.caseId]);
     return { deleted: rows.length };
+  });
+
+  // ---- v5 AI notes: transcript + summary per finished sitting, for the panel only
+  // rooms that ended a little while ago (egress needs a moment to close the files), have
+  // recordings, and have no notes yet or failed fewer than 3 times (retried after 10 minutes)
+  async function dueRooms(sittingId?: string) {
+    const { rows } = await db.query(
+      `SELECT m.* FROM rooms m LEFT JOIN ai_notes n ON n.room_id = m.id
+       WHERE m.ended_at IS NOT NULL AND ($1::uuid IS NOT NULL OR m.ended_at < now() - interval '30 seconds')
+         AND ($1::uuid IS NULL OR m.sitting_id = $1)
+         AND EXISTS (SELECT 1 FROM recordings r WHERE r.room_id = m.id AND r.deleted_at IS NULL)
+         AND (n.room_id IS NULL OR (n.status = 'failed' AND n.attempts < 3 AND ($1::uuid IS NOT NULL OR n.updated_at < now() - interval '10 minutes'))
+              OR (n.status = 'working' AND n.updated_at < now() - interval '30 minutes'))
+       ORDER BY m.ended_at LIMIT 5`,
+      [sittingId ?? null],
+    );
+    return rows;
+  }
+
+  async function notesFor(room: Record<string, any>) {
+    if (!ai) return "off";
+    // claim the room so two runs never transcribe the same sitting
+    const claim = await db.query(
+      `INSERT INTO ai_notes (room_id, sitting_id, case_id, status, attempts) VALUES ($1,$2,$3,'working',1)
+       ON CONFLICT (room_id) DO UPDATE SET status = 'working', attempts = ai_notes.attempts + 1, updated_at = now()
+         WHERE ai_notes.status IN ('failed','working') RETURNING attempts`,
+      [room.id, room.sitting_id, room.case_id],
+    );
+    if (!claim.rows[0]) return "skipped";
+    try {
+      const [recs, who] = await Promise.all([
+        db.query("SELECT identity, object_key, started_at FROM recordings WHERE room_id = $1 AND deleted_at IS NULL ORDER BY started_at", [room.id]),
+        internalCall<{ names: Record<string, string> }>(CASE_URL, `/internal/sittings/${room.sitting_id}/speakers`),
+      ]);
+      const tracks = recs.rows.map((r) => ({ identity: r.identity, startedAtMs: new Date(r.started_at).getTime(), audio: () => readObject(r.object_key) }));
+      const n = await buildNotes(ai, tracks, who.names, room.label);
+      await db.query("UPDATE ai_notes SET status = $2, transcript = $3, summary = $4, model = $5, error = NULL, updated_at = now() WHERE room_id = $1", [room.id, n.status, n.transcript, n.summary, n.model]);
+      return n.status;
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err).slice(0, 300);
+      await db.query("UPDATE ai_notes SET status = 'failed', error = $2, updated_at = now() WHERE room_id = $1", [room.id, msg]);
+      app.log.warn({ room: room.name, err: msg }, "ai notes failed");
+      return "failed";
+    }
+  }
+
+  // the sweep calls this; tests call it with a sitting id to run one at once
+  app.post<{ Body: { sittingId?: string } }>("/internal/ai-notes/run", async (req) => {
+    requireInternal(req);
+    const out: Record<string, string> = {};
+    for (const room of await dueRooms(req.body?.sittingId)) out[room.sitting_id] = await notesFor(room);
+    return { ran: out, enabled: !!ai };
+  });
+
+  app.get<{ Querystring: { caseId: string } }>("/internal/ai-notes", async (req) => {
+    requireInternal(req);
+    const { rows } = await db.query("SELECT sitting_id, status, transcript, summary, model, updated_at FROM ai_notes WHERE case_id = $1 ORDER BY updated_at", [req.query.caseId]);
+    return { enabled: !!ai, notes: rows.map((r) => ({ sittingId: r.sitting_id, status: r.status === "failed" ? "working" : r.status, transcript: r.transcript, summary: r.summary, model: r.model, updatedAt: r.updated_at })) };
   });
 
   return app;
